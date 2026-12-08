@@ -15,10 +15,22 @@ namespace DemoRecording
     {
         private delegate bool WindowCallback(IntPtr window, IntPtr data);
 
+        [StructLayout(LayoutKind.Sequential)]
+        private struct WindowRect
+        {
+            public int Left, Top, Right, Bottom;
+        }
+
         [DllImport("user32.dll")]
         private static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
         [DllImport("user32.dll")]
         private static extern bool EnumWindows(WindowCallback callback, IntPtr data);
+        [DllImport("user32.dll")]
+        private static extern bool EnumChildWindows(IntPtr parent, WindowCallback callback, IntPtr data);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetClassName(IntPtr window, StringBuilder name, int capacity);
+        [DllImport("user32.dll")]
+        private static extern bool GetWindowRect(IntPtr window, out WindowRect rect);
         [DllImport("user32.dll")]
         private static extern bool IsWindowVisible(IntPtr window);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
@@ -84,8 +96,13 @@ namespace DemoRecording
 
         private static IntPtr ChromeWindow(string marker)
         {
-            return VisibleWindows().Find(window => ProcessName(window) == "chrome" &&
+            var matches = VisibleWindows().FindAll(window => ProcessName(window) == "chrome" &&
                 WindowTitle(window).StartsWith(marker + " - ", StringComparison.Ordinal));
+            var foreground = GetForegroundWindow();
+            if (matches.Contains(foreground)) return foreground;
+            if (matches.Count > 1)
+                throw new InvalidOperationException("Several Chrome windows have the same title. Bring the recording tab to the foreground.");
+            return matches.Count == 1 ? matches[0] : IntPtr.Zero;
         }
 
         private static void ActivateChrome(IntPtr chrome)
@@ -132,6 +149,65 @@ namespace DemoRecording
             return chrome.ToInt64();
         }
 
+        private static Rectangle FindViewport(IntPtr chrome, int width, int height, bool matchAspectRatio = false)
+        {
+            var display = Screen.FromHandle(chrome).Bounds;
+            var name = new StringBuilder(64);
+            var viewport = Rectangle.Empty;
+            int count = 0;
+            EnumChildWindows(chrome, (child, data) =>
+            {
+                if (!IsWindowVisible(child) || GetClassName(child, name, name.Capacity) == 0 ||
+                    name.ToString() != "Chrome_RenderWidgetHostHWND") return true;
+                WindowRect bounds;
+                if (!GetWindowRect(child, out bounds)) return true;
+                var rect = Rectangle.FromLTRB(bounds.Left, bounds.Top, bounds.Right, bounds.Bottom);
+                bool matchesSize = matchAspectRatio
+                    ? (long)rect.Width * height == (long)rect.Height * width
+                    : rect.Width == width && rect.Height == height;
+                if (matchesSize && rect.Width > 0 && rect.Height > 0 && display.Contains(rect))
+                {
+                    viewport = rect;
+                    count++;
+                }
+                return true;
+            }, IntPtr.Zero);
+            return count == 1 ? viewport : Rectangle.Empty;
+        }
+
+        public static string PreparedViewport(string title, int width, int height)
+        {
+            var chrome = ChromeWindow(title);
+            ActivateChrome(chrome);
+            var frame = FindViewport(chrome, width, height, matchAspectRatio: true);
+            if (frame.IsEmpty)
+                throw new InvalidOperationException(
+                    "Could not identify a single visible Chrome viewport with the requested aspect ratio. " +
+                    "Check the device toolbar dimensions and keep the whole page visible on one display.");
+            return String.Format("{0},{1},{2},{3},{4}", chrome.ToInt64(), frame.X, frame.Y, frame.Width, frame.Height);
+        }
+
+        public static string Viewport(long handle, int width, int height, bool settle)
+        {
+            var chrome = new IntPtr(handle);
+            if (ProcessName(chrome) != "chrome")
+                throw new InvalidOperationException("The recording Chrome window has closed.");
+            Rectangle frame;
+            if (settle)
+            {
+                // Wait for Chrome to finish removing the remote debugging banner before taking coordinates.
+                Thread.Sleep(500);
+                frame = FindViewport(chrome, width, height);
+                Thread.Sleep(150);
+                if (frame != FindViewport(chrome, width, height)) frame = Rectangle.Empty;
+            }
+            else
+            {
+                frame = FindViewport(chrome, width, height);
+            }
+            return String.Format("{0},{1},{2},{3},{4}", handle, frame.X, frame.Y, frame.Width, frame.Height);
+        }
+
         private static Rectangle MeasureMarker(Rectangle bounds)
         {
             using (var image = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format32bppRgb))
@@ -171,6 +247,11 @@ namespace DemoRecording
             return FindSnippingControl(id, out window);
         }
 
+        public static bool IsSnippingCaptureActive()
+        {
+            return FindSnippingControl(SelectionControl) != null || FindSnippingControl("StopButton") != null;
+        }
+
         private static AutomationElement FindSnippingControl(string id, out IntPtr ownerWindow, Rectangle? screen = null)
         {
             foreach (var window in VisibleWindows())
@@ -206,22 +287,49 @@ namespace DemoRecording
             ((InvokePattern)button.GetCurrentPattern(InvokePattern.Pattern)).Invoke();
         }
 
-        private static IntPtr WaitForSelectionFocus(Rectangle screen)
+        private static IntPtr OpenRecordingSelection(Rectangle screen)
         {
+            const string uri = "ms-screenclip://capture/video?api-version=1.2&user-agent=DemoRecording&auto-save";
+            using (Process.Start(uri)) {}
             IntPtr overlay = IntPtr.Zero;
-            bool requestedFocus = false;
-            for (int attempt = 0; attempt < 30; attempt++)
+            bool requestedVideoMode = false;
+            bool requestedCapture = false;
+            for (int attempt = 0; attempt < 80; attempt++)
             {
                 var foreground = GetForegroundWindow();
                 if (foreground != IntPtr.Zero && Screen.FromHandle(foreground).Bounds == screen &&
                     SnippingControlIn(foreground, SelectionControl) != null) return foreground;
 
-                // Snipping Tool can expose the selection before Windows transfers focus to it.
-                if (attempt >= 4 && !requestedFocus &&
-                    FindSnippingControl(SelectionControl, out overlay, screen) != null)
+                IntPtr selectionWindow;
+                if (FindSnippingControl(SelectionControl, out selectionWindow, screen) != null)
                 {
-                    SetForegroundWindow(overlay);
-                    requestedFocus = true;
+                    if (overlay != selectionWindow) SetForegroundWindow(selectionWindow);
+                    overlay = selectionWindow;
+                }
+                else if (attempt >= 8 && !requestedCapture)
+                {
+                    // Some versions open the main window in screenshot mode for a video URI.
+                    IntPtr mainWindow;
+                    var newCapture = FindSnippingControl("NewCaptureButton", out mainWindow);
+                    if (newCapture != null)
+                    {
+                        var modeSwitch = SnippingControlIn(mainWindow, "CaptureModeToggleSwitch");
+                        object pattern;
+                        if (modeSwitch != null && modeSwitch.TryGetCurrentPattern(TogglePattern.Pattern, out pattern))
+                        {
+                            var mode = (TogglePattern)pattern;
+                            if (mode.Current.ToggleState == ToggleState.On)
+                            {
+                                Click(newCapture);
+                                requestedCapture = true;
+                            }
+                            else if (mode.Current.ToggleState == ToggleState.Off && !requestedVideoMode)
+                            {
+                                mode.Toggle();
+                                requestedVideoMode = true;
+                            }
+                        }
+                    }
                 }
                 Thread.Sleep(150);
             }
@@ -248,36 +356,24 @@ namespace DemoRecording
                 throw new InvalidOperationException("The pointer could not reach the selection boundary.");
         }
 
-        public static string Select(long handle, int x, int y, int width, int height)
+        public static string Select(long handle, int x, int y, int width, int height, bool live, string title)
         {
             var chrome = new IntPtr(handle);
             if (ProcessName(chrome) != "chrome")
                 throw new InvalidOperationException("The recording Chrome window has closed.");
-            if (FindSnippingControl(SelectionControl) != null ||
-                FindSnippingControl("StopButton") != null)
+            if (IsSnippingCaptureActive())
                 throw new InvalidOperationException("Close the existing Snipping Tool capture before preparing a new one.");
 
             ActivateChrome(chrome);
-            const string uri = "ms-screenclip://capture/video?api-version=1.2&user-agent=DemoRecording&auto-save";
-            using (Process.Start(uri)) {}
+            if (!String.IsNullOrEmpty(title) && !WindowTitle(chrome).StartsWith(title + " - ", StringComparison.Ordinal))
+                throw new InvalidOperationException("The active Chrome tab changed before Snipping Tool opened.");
+            var requested = new Rectangle(x, y, width, height);
+            if (live && requested != FindViewport(chrome, width, height))
+                throw new InvalidOperationException("The Chrome viewport moved before Snipping Tool opened.");
             bool verified = false;
             try
             {
-                for (int attempt = 0; attempt < 30; attempt++)
-                {
-                    if (FindSnippingControl(SelectionControl) != null) break;
-                    var newCapture = FindSnippingControl("NewCaptureButton");
-                    if (newCapture != null)
-                    {
-                        if (FindSnippingControl("WinShiftRTipText") == null)
-                            throw new InvalidOperationException("Snipping Tool did not enter video mode.");
-                        Click(newCapture);
-                        break;
-                    }
-                    Thread.Sleep(150);
-                }
-                var overlay = WaitForSelectionFocus(Screen.FromHandle(chrome).Bounds);
-                var requested = new Rectangle(x, y, width, height);
+                var overlay = OpenRecordingSelection(Screen.FromHandle(chrome).Bounds);
                 MoveCursor(requested.Location);
                 if (GetForegroundWindow() != overlay)
                     throw new InvalidOperationException("The Snipping Tool overlay lost focus before selection.");

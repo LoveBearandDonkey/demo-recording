@@ -13,13 +13,31 @@ const input = "Demo Browser";
 const fps = 30;
 const recordingQuality = 16;
 const folderScript = "open-recording-folder.lua";
-const help = 'Usage: node record.cjs "<URL or HTML path>" [--size 1920x1080|screen-16:9] [--obs]';
+const help = 'Usage: node record.cjs "<URL or HTML path>" [--size 1920x1080|screen-16:9] [--new | --obs | --prepared-tab "<page title>"]\n' +
+  'Chrome reuses the matching open tab by default. Use --new to open a separate Chrome window. ' +
+  'Use --prepared-tab after verifying the address and device toolbar size in an open Chrome tab.';
 
 function powershell(command, env = {}) {
   return execFileSync("powershell.exe", [
     "-NoProfile", "-NonInteractive", "-Command",
     "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); " + command,
   ], { encoding: "utf8", env: { ...process.env, ...env }, windowsHide: true }).trim();
+}
+
+function openScreenRecordingFolderAfterSave(folder, since, storage) {
+  fs.mkdirSync(storage, { recursive: true });
+  const lease = path.join(storage, "screen-recording-watcher");
+  const token = randomUUID();
+  fs.writeFileSync(lease, token);
+  powershell(
+    "$script = '\"' + $env:DEMO_SCREEN_SCRIPT + '\"'; " +
+    "Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') " +
+    "-ArgumentList @('-NoProfile', '-NonInteractive', '-File', $script) -WindowStyle Hidden",
+    {
+      DEMO_SCREEN_SCRIPT: path.join(__dirname, "screen-windows.ps1"),
+      DEMO_SCREEN_REQUEST: JSON.stringify({ action: "open-after-save", folder, since, lease, token }),
+    },
+  );
 }
 
 function displaySize() {
@@ -329,10 +347,21 @@ async function run({ args = process.argv.slice(2), resolveLocalUrl, usage = help
   const { values, positionals } = parseArgs({
     args,
     allowPositionals: true,
-    options: { help: { type: "boolean" }, size: { type: "string", default: "1920x1080" }, obs: { type: "boolean" } },
+    options: {
+      help: { type: "boolean" },
+      size: { type: "string", default: "1920x1080" },
+      new: { type: "boolean" },
+      obs: { type: "boolean" },
+      "prepared-tab": { type: "string" },
+    },
   });
   if (values.help) return console.log(usage);
   if (positionals.length !== 1) throw new Error(usage);
+  if (values.new && values.obs) throw new Error("Use either --new or --obs.");
+  const preparedTab = values["prepared-tab"];
+  if (preparedTab !== undefined && (!preparedTab.trim() || values.new || values.obs)) {
+    throw new Error("--prepared-tab requires the current page title and uses the existing Chrome tab route.");
+  }
   if (process.platform !== "win32" || !globalThis.WebSocket) throw new Error("Requires Windows and Node.js 22+.");
   const size = recordingSize(values.size);
   const target = await recordingTarget(positionals[0], resolveLocalUrl);
@@ -340,7 +369,8 @@ async function run({ args = process.argv.slice(2), resolveLocalUrl, usage = help
   const videos = powershell("[Environment]::GetFolderPath('MyVideos')") || path.join(process.env.USERPROFILE, "Videos");
   if (!values.obs) {
     const recordings = path.join(videos, "Screen Recordings");
-    await prepareScreen(target, size, path.join(storage, "chrome"), recordings, () => {
+    const since = Date.now();
+    await prepareScreen(target, size, values.new ? path.join(storage, "chrome") : undefined, recordings, () => {
       powershell(
         "if (!(Get-AppxPackage -Name Microsoft.ScreenSketch)) { throw 'Install Windows Snipping Tool before preparing a screen recording.' }",
       );
@@ -349,7 +379,9 @@ async function run({ args = process.argv.slice(2), resolveLocalUrl, usage = help
         "$shell = New-Object -ComObject Shell.Application; $shell.Explore($env:DEMO_RECORD_FOLDER)",
         { DEMO_RECORD_FOLDER: recordings },
       );
-    });
+    }, preparedTab);
+    openScreenRecordingFolderAfterSave(recordings, since, storage);
+    console.log("File Explorer will open the recording folder when Snipping Tool finishes saving.");
     return;
   }
   const stage = path.join(storage, "portable");

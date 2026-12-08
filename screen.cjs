@@ -28,7 +28,7 @@ function windows(action, data) {
       timeout: 30_000,
     });
     const numbers = output.trim().split(",").map(Number);
-    const counts = { maximize: 1, measure: 5, select: 4 };
+    const counts = { maximize: 1, measure: 5, viewport: 5, "prepared-viewport": 5, select: 4 };
     if (numbers.length !== counts[action] || !numbers.every(Number.isSafeInteger)) {
       throw new Error("Windows did not report physical screen coordinates.");
     }
@@ -79,7 +79,7 @@ async function openChrome(profile, beforeLaunch) {
   throw new Error("Chrome did not open a DevTools session in the recording profile.");
 }
 
-async function connect(target) {
+async function connect(target, connectionTimeout = 5000) {
   const socket = new WebSocket(target.webSocketDebuggerUrl);
   const pending = new Map();
   let nextId = 0;
@@ -87,7 +87,7 @@ async function connect(target) {
     const timer = setTimeout(() => {
       socket.close();
       reject(new Error("Chrome DevTools connection timed out."));
-    }, 5000);
+    }, connectionTimeout);
     socket.addEventListener("open", () => { clearTimeout(timer); resolve(); }, { once: true });
     socket.addEventListener("error", () => {
       clearTimeout(timer);
@@ -110,7 +110,7 @@ async function connect(target) {
     }
     pending.clear();
   });
-  function call(method, params = {}) {
+  function send(method, params, sessionId) {
     if (socket.readyState !== WebSocket.OPEN) throw new Error("Chrome DevTools disconnected.");
     return new Promise((resolve, reject) => {
       const id = ++nextId;
@@ -119,23 +119,64 @@ async function connect(target) {
         reject(new Error(`Chrome did not respond to ${method}.`));
       }, 8000);
       pending.set(id, { timer, resolve, reject });
-      socket.send(JSON.stringify({ id, method, params }));
+      socket.send(JSON.stringify({ id, method, params, sessionId }));
     });
   }
-  return {
-    call,
-    async evaluate(expression) {
-      const { result, exceptionDetails } = await call("Runtime.evaluate", {
-        expression, awaitPromise: true, returnByValue: true,
-      });
-      if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
-      return result.value;
-    },
-    close: () => socket.close(),
-  };
+  function session(sessionId) {
+    const call = (method, params = {}) => send(method, params, sessionId);
+    return {
+      call,
+      async evaluate(expression) {
+        const { result, exceptionDetails } = await call("Runtime.evaluate", {
+          expression, awaitPromise: true, returnByValue: true,
+        });
+        if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
+        return result.value;
+      },
+    };
+  }
+  async function close() {
+    if (socket.readyState === WebSocket.CLOSED) return;
+    const closed = new Promise((resolve) => socket.addEventListener("close", resolve, { once: true }));
+    socket.close();
+    await Promise.race([closed, delay(1500, undefined, { ref: false })]);
+  }
+  return { ...session(), session, close };
 }
 
-async function enableDeviceToolbar(frontend, width, height) {
+async function connectExistingChrome() {
+  const profile = process.env.DEMO_CHROME_USER_DATA_DIR ||
+    path.join(process.env.LOCALAPPDATA, "Google", "Chrome", "User Data");
+  const portFile = path.join(profile, "DevToolsActivePort");
+  let portInfo;
+  try {
+    portInfo = fs.readFileSync(portFile, "utf8");
+  } catch (error) {
+    if (error.code !== "ENOENT") throw new Error(`Could not read the Chrome debugging endpoint: ${error.message}`);
+    throw new Error(`No Chrome debugging endpoint in ${profile}. ` +
+      "To keep recording the current tab, configure Chrome's device toolbar and use --prepared-tab. " +
+      "If remote debugging is already enabled, verify that this is the window's user data directory.");
+  }
+  const [port, endpoint] = portInfo.trim().split(/\r?\n/);
+  if (!/^\d+$/.test(port) || Number(port) < 1 || Number(port) > 65535 ||
+      !/^\/devtools\/browser(?:\/[a-f\d-]+)?$/i.test(endpoint)) {
+    throw new Error(`Chrome's debugging endpoint file is invalid: ${portFile}.`);
+  }
+  console.log("Connecting to the open Chrome session. If Chrome asks for permission, click Allow.");
+  try {
+    return await connect({ webSocketDebuggerUrl: `ws://127.0.0.1:${port}${endpoint}` }, 45_000);
+  } catch (error) {
+    throw new Error(`${error.message} A debugging endpoint was found in ${profile}. ` +
+      "Check that the Chrome window is still open, and click Allow if Chrome asks to connect.");
+  }
+}
+
+async function attach(browser, targetId) {
+  const { sessionId } = await browser.call("Target.attachToTarget", { targetId, flatten: true });
+  return browser.session(sessionId);
+}
+
+async function enableDeviceToolbar(frontend, width, height, responsive = false) {
   // This runs in Chrome's own DevTools frontend, separate from the demo page.
   const setup = `(async () => {
     const { AdvancedApp } = await import('./panels/emulation/emulation.js');
@@ -150,7 +191,7 @@ async function enableDeviceToolbar(frontend, width, height) {
       await actions.getAction('emulation.toggle-device-mode').execute();
     }
     if (dock.dockSide() !== 'undocked') dock.setDockSide('undocked');
-    globalThis.demoRecordingView = { app, model, UA: DeviceModeModel.UA };
+    globalThis.demoRecordingView = { app, model, UA: DeviceModeModel.UA, Type: DeviceModeModel.Type };
   })()`;
   for (let attempt = 0; ; attempt++) {
     try {
@@ -166,8 +207,9 @@ async function enableDeviceToolbar(frontend, width, height) {
     await delay(150);
   }
   await frontend.evaluate(`(() => {
-    const { app, model, UA } = demoRecordingView;
+    const { app, model, UA, Type } = demoRecordingView;
     if (!app.toolboxWindow) throw new Error('Chrome could not undock DevTools.');
+    if (${responsive} && model.type() !== Type.Responsive) model.emulate(Type.Responsive, null, null);
     model.uaSetting().set(UA.DESKTOP ?? UA.Desktop);
     model.setSizeAndScaleToFit(${width}, ${height});
     const size = model.appliedDeviceSize();
@@ -188,14 +230,7 @@ function gcd(a, b) {
   return a;
 }
 
-async function fittedViewport(page, frontend, marker, [width, height]) {
-  await enableDeviceToolbar(frontend, width, height);
-  await page.evaluate(`(() => {
-    document.title = ${JSON.stringify(marker)};
-    document.documentElement.style.background = '#15dbb9';
-  })()`);
-  await page.call("Page.bringToFront");
-  windows("maximize", { marker });
+async function fittedViewport(frontend, [width, height], measure) {
   const { scale, dpi } = await frontend.evaluate(`(() => {
     const { app, model } = demoRecordingView;
     model.setSizeAndScaleToFit(${width}, ${height});
@@ -209,23 +244,43 @@ async function fittedViewport(page, frontend, marker, [width, height]) {
     const zoom = multiple / (dpi * divisor);
     await frontend.evaluate(`demoRecordingView.model.setScale(${zoom})`);
     await delay(250);
-    const [handle, x, y, measuredWidth, measuredHeight] = windows("measure", { marker });
-    const layout = await frontend.evaluate(viewportLayout);
-    if (measuredWidth === multiple * (width / divisor) && measuredHeight === multiple * (height / divisor)) {
+    const expectedWidth = multiple * (width / divisor);
+    const expectedHeight = multiple * (height / divisor);
+    const [handle, x, y, measuredWidth, measuredHeight] = measure(expectedWidth, expectedHeight);
+    if (measuredWidth === expectedWidth && measuredHeight === expectedHeight) {
+      const layout = await frontend.evaluate(viewportLayout);
       return { handle, x, y, width: measuredWidth, height: measuredHeight, layout, zoom };
     }
   }
   throw new Error("Chrome did not display an exact-ratio pixel rectangle at the fitted zoom on this screen.");
 }
 
-async function prepareScreen(target, size, profile, folder, openFolder) {
+async function verifyViewport(page, frontend, size, frame) {
+  const viewport = await page.evaluate("[innerWidth, innerHeight]");
+  const layout = await frontend.evaluate(viewportLayout);
+  if (size.some((value, index) => viewport[index] !== value) ||
+      layout.some((value, index) => value !== frame.layout[index])) {
+    throw new Error(`Chrome did not keep the requested viewport or display layout. ` +
+      `Expected viewport ${size.join("×")}, got ${viewport.join("×")}. ` +
+      `DevTools layout changed from [${frame.layout}] to [${layout}].`);
+  }
+}
+
+async function prepareNewChrome(url, size, profile, openFolder) {
   const session = await openChrome(profile, openFolder);
   const page = await connect(session.page);
   let frontend;
   try {
     frontend = await connect(session.devtools);
-    const frame = await fittedViewport(page, frontend, `Demo Recording ${randomUUID()}`, size);
-    const url = target.is_local_file ? pathToFileURL(target.local_file).href : target.url;
+    await enableDeviceToolbar(frontend, ...size, true);
+    const marker = `Demo Recording ${randomUUID()}`;
+    await page.evaluate(`(() => {
+      document.title = ${JSON.stringify(marker)};
+      document.documentElement.style.background = '#15dbb9';
+    })()`);
+    await page.call("Page.bringToFront");
+    windows("maximize", { marker });
+    let frame = await fittedViewport(frontend, size, () => windows("measure", { marker }));
     const navigation = await page.call("Page.navigate", { url });
     if (navigation.errorText) throw new Error(`Chrome could not open the page: ${navigation.errorText}`);
     for (let attempt = 0; attempt < 60; attempt++) {
@@ -234,29 +289,114 @@ async function prepareScreen(target, size, profile, folder, openFolder) {
       if (attempt === 59) throw new Error("The recording page did not finish loading.");
       await delay(250);
     }
-    const viewport = await page.evaluate("[innerWidth, innerHeight]");
-    const layout = await frontend.evaluate(viewportLayout);
-    if (size.some((value, index) => viewport[index] !== value) ||
-        layout.some((value, index) => value !== frame.layout[index])) {
-      throw new Error(`Chrome's viewport or display layout changed after loading the page. ` +
-        `Expected viewport ${size.join("×")}, got ${viewport.join("×")}. ` +
-        `DevTools layout changed from [${frame.layout}] to [${layout}].`);
+    const handle = frame.handle;
+    const measure = (width, height) => windows("viewport", { handle, width, height, settle: false });
+    const [, x, y, actualWidth, actualHeight] = measure(frame.width, frame.height);
+    const [scale, dpi] = await frontend.evaluate("[demoRecordingView.model.fitScale(), demoRecordingView.app.toolboxWindow.devicePixelRatio]");
+    const divisor = gcd(...size);
+    const fitsCurrentWindow = x === frame.x && y === frame.y &&
+      actualWidth === frame.width && actualHeight === frame.height &&
+      Math.floor(scale * dpi * divisor + 1e-7) === Math.round(frame.zoom * dpi * divisor);
+    if (!fitsCurrentWindow) frame = await fittedViewport(frontend, size, measure);
+    await verifyViewport(page, frontend, size, frame);
+    return {
+      frame,
+      close: async () => {
+        await frontend.close();
+        await page.close();
+      },
+      cancel: () => page.call("Browser.close"),
+    };
+  } catch (error) {
+    await page.call("Browser.close").catch(() => {});
+    await frontend?.close();
+    await page.close();
+    throw error;
+  }
+}
+
+async function prepareExistingChrome(url, size, openFolder) {
+  const browser = await connectExistingChrome();
+  let frame;
+  try {
+    const { targetInfos } = await browser.call("Target.getTargets");
+    const matches = targetInfos.filter((target) => target.type === "page" && target.url === url);
+    if (matches.length === 0) {
+      throw new Error("No open Chrome tab matches this URL. Use the full address of the open tab, or use --new to open a separate window.");
     }
-    const { layout: _, zoom, ...selection } = frame;
-    const [x, y, width, height] = windows("select", selection);
+    if (matches.length !== 1) {
+      throw new Error("More than one open Chrome tab matches this URL. Leave the intended tab as the only match and retry.");
+    }
+    const { targetId } = matches[0];
+    await openFolder();
+    const page = await attach(browser, targetId);
+    const originalPage = await page.evaluate(
+      "[location.href, performance.timeOrigin, window.scrollX, window.scrollY]",
+    );
+    if (originalPage[0] !== url) throw new Error("The recording tab changed address before preparation.");
+    const { targetId: devtoolsId } = await browser.call("Target.openDevTools", { targetId });
+    const frontend = await attach(browser, devtoolsId);
+    await enableDeviceToolbar(frontend, ...size);
+    await page.call("Page.bringToFront");
+    const { targetInfo: { title } } = await browser.call("Target.getTargetInfo", { targetId });
+    const [handle] = windows("maximize", { marker: title || url });
+    frame = await fittedViewport(frontend, size, (width, height) => windows("viewport", { handle, width, height }));
+    await verifyViewport(page, frontend, size, frame);
+    const isOriginalDocument = await page.evaluate(`(() => {
+      const [address, timeOrigin, left, top] = ${JSON.stringify(originalPage)};
+      if (location.href !== address || performance.timeOrigin !== timeOrigin) return false;
+      if (window.scrollX !== left || window.scrollY !== top) {
+        window.scrollTo({ left, top, behavior: "instant" });
+      }
+      return true;
+    })()`);
+    if (!isOriginalDocument) {
+      throw new Error("The original page changed during Chrome viewport preparation.");
+    }
+  } finally {
+    await browser.close();
+  }
+  // Chrome removes the debugging banner when the connection closes, which can move the viewport.
+  const { handle, width, height } = frame;
+  const [, x, y, actualWidth, actualHeight] = windows("viewport", { handle, width, height, settle: true });
+  if (actualWidth !== width || actualHeight !== height) {
+    throw new Error("Could not verify the existing Chrome viewport after disconnecting DevTools.");
+  }
+  return { frame: { ...frame, x, y } };
+}
+
+async function prepareScreen(target, size, profile, folder, openFolder, preparedTab) {
+  const url = target.is_local_file ? pathToFileURL(target.local_file).href : target.url;
+  let session;
+  if (preparedTab) {
+    const [width, height] = size;
+    const [handle, x, y, actualWidth, actualHeight] = windows("prepared-viewport", { title: preparedTab, width, height });
+    console.log(`Measured Chrome area: ${actualWidth}×${actualHeight} physical pixels at (${x}, ${y}).`);
+    await openFolder();
+    session = { frame: { handle, x, y, width: actualWidth, height: actualHeight } };
+  } else {
+    session = profile
+      ? await prepareNewChrome(url, size, profile, openFolder)
+      : await prepareExistingChrome(url, size, openFolder);
+  }
+  try {
+    const { layout: _, zoom, ...selection } = session.frame;
+    const [x, y, width, height] = windows("select", { ...selection, live: true, title: preparedTab });
     if (x !== selection.x || y !== selection.y || width !== selection.width || height !== selection.height ||
         width * size[1] !== height * size[0]) {
       throw new Error("The recording selection does not match Chrome's physical viewport and aspect ratio.");
     }
-    console.log(`Chrome viewport: ${size.join("×")}, DevTools zoom: ${(zoom * 100).toFixed(2)}%.`);
+    console.log(profile ? "Chrome route: new recording window." : "Chrome route: reused open tab.");
+    console.log(preparedTab
+      ? `Chrome viewport supplied from the device toolbar: ${size.join("×")}.`
+      : `Chrome viewport: ${size.join("×")}, DevTools zoom: ${(zoom * 100).toFixed(2)}%.`);
     console.log(`Verified Snipping Tool selection: ${width}×${height} physical pixels at (${x}, ${y}). Click Start to record.`);
     console.log(`Recording folder: ${folder}`);
   } catch (error) {
-    await page.call("Browser.close").catch(() => {});
+    if (session.cancel) await session.cancel().catch(() => {});
     throw error;
   } finally {
-    frontend?.close();
-    page.close();
+    await session.close?.();
   }
 }
 
