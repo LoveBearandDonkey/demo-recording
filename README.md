@@ -2,9 +2,31 @@
 
 给 OBS 传入一个网页链接或 HTML 文件和指定尺寸。工具打开页面交互窗口，把页面视口、OBS 画布和输出设成相同的宽高。录制由你手动开始。
 
-## 使用
+## 环境依赖
 
-需要 Windows、Node.js 22+ 和 OBS Studio 32。在任意项目目录中执行，示例中的 `D:\Projects\demo-recording` 换成你本机的工具仓库路径。脚本使用 Node.js 自带模块。
+- Windows 桌面环境，系统自带的 Windows PowerShell（`powershell.exe`）可用。
+- Node.js 22 或更高版本。可用 `node --version` 检查。代码只使用 Node.js 内置模块，克隆后即可运行。
+- OBS Studio 32 的 Windows 64 位标准安装，包含内置的浏览器源（Browser Source）和 OBS WebSocket。本机验证版本为 OBS 32.2.2、Node.js 24.14.0。
+
+默认从 Windows 的 Program Files 目录查找 OBS。自定义安装位置时，在当前 PowerShell 中将 `DEMO_OBS_ROOT` 设为包含 `bin`、`data` 和 `obs-plugins` 的安装根目录。首次运行会在 `%LOCALAPPDATA%\DemoRecording\portable` 创建独立配置并生成 OBS WebSocket 认证密码。
+
+## 提示词模板
+
+在目标项目的 Codex 会话中使用。将工具路径替换为此仓库在你电脑上的实际位置。
+
+```text
+请用 D:\Projects\demo-recording\record.cjs 帮我准备 OBS 录屏。
+要录的页面是 <网页链接或 HTML 文件路径>。
+录制尺寸是 <宽×高，或按本机主屏取最大 16:9>。
+请打开页面交互窗口并配置好 OBS，等我手动点「开始录制」。
+```
+
+- **项目内的 HTML**「用 `D:\Projects\demo-recording\record.cjs` 准备录制 `demo/index.html`，尺寸 2880×1800，等我手动开录。」
+- **项目预览地址**「用 `D:\Projects\demo-recording\record.cjs` 准备录制 `http://localhost:5173/demo`，按本机主屏取最大 16:9，等我手动开录。」
+
+## 命令行
+
+在目标项目目录执行，示例中的 `D:\Projects\demo-recording` 换成工具仓库的实际路径。
 
 ```powershell
 node "D:\Projects\demo-recording\record.cjs" "demo/index.html" --size 2880x1800
@@ -24,6 +46,6 @@ node "D:\Projects\demo-recording\record.cjs" "file:///D:/Projects/MyDemo/index.h
 
 OBS 浏览器源录制页面画面及页面音频。交互窗口使用独立的浏览器会话。系统鼠标和浏览器原生弹窗不会进入视频，页面自行绘制的指针、点击反馈和弹层会被录入。
 
-工具通过 `%LOCALAPPDATA%\DemoRecording\portable` 使用独立的 OBS 配置。OBS 安装在自定义目录时，用 `DEMO_OBS_ROOT` 指定包含 `bin`、`data` 和 `obs-plugins` 的目录。工具从本机连接 OBS WebSocket，并使用首次运行生成的密码认证。
+## 项目集成
 
 需要集成项目自己的预览服务时，可在 Node.js 中调用 `require("./record.cjs").run({ resolveLocalUrl })`。`resolveLocalUrl` 接收已验证的本地 HTML 绝对路径，可以返回预览链接。返回空值时由 OBS 直接打开本地文件。
