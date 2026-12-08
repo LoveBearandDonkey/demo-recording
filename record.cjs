@@ -5,12 +5,15 @@ const path = require("node:path");
 const { fileURLToPath } = require("node:url");
 const { setTimeout: delay } = require("node:timers/promises");
 const { parseArgs } = require("node:util");
+const { prepareScreen } = require("./screen.cjs");
 
 const profile = "Demo Recording";
 const scene = "Demo";
 const input = "Demo Browser";
 const fps = 30;
-const help = 'Usage: node record.cjs "<URL or HTML path>" [--size 1920x1080|screen-16:9]';
+const recordingQuality = 16;
+const folderScript = "open-recording-folder.lua";
+const help = 'Usage: node record.cjs "<URL or HTML path>" [--size 1920x1080|screen-16:9] [--obs]';
 
 function powershell(command, env = {}) {
   return execFileSync("powershell.exe", [
@@ -90,8 +93,8 @@ function prepareObs(stage, recordings, [width, height]) {
     'OBSBasic.StopRecording={"bindings":[{"control":true,"shift":true,"key":"OBS_KEY_F10"}]}', "",
   ].join("\n"));
   writeJson(path.join(profilePath, "recordEncoder.json"), quickSync
-    ? { rate_control: "ICQ", icq_quality: 22, target_usage: "TU4", profile: "high", keyint_sec: 2 }
-    : { rate_control: "CRF", crf: 22, preset: "veryfast", profile: "high", keyint_sec: 2 });
+    ? { rate_control: "ICQ", icq_quality: recordingQuality, target_usage: "TU4", profile: "high", keyint_sec: 2 }
+    : { rate_control: "CRF", crf: recordingQuality, preset: "veryfast", profile: "high", keyint_sec: 2 });
   writeJson(path.join(config, "basic", "scenes", profile + ".json"), {
     name: profile,
     current_scene: scene,
@@ -258,23 +261,103 @@ async function waitForObs(socket) {
   }
 }
 
+async function updateObsSetup(stage, settings) {
+  const config = path.join(stage, "config", "obs-studio");
+  const collectionFile = path.join(config, "basic", "scenes", profile + ".json");
+  const encoderFile = path.join(config, "basic", "profiles", profile, "recordEncoder.json");
+  const scriptPath = path.join(stage, folderScript).replaceAll("\\", "/");
+  const script = fs.readFileSync(path.join(__dirname, folderScript), "utf8");
+  const read = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
+  const scripts = (collection) => collection.modules?.["scripts-tool"] ?? [];
+  const isFolderScript = (item) => item.path === scriptPath;
+  const needsQualityUpdate = (encoder) =>
+    (encoder.rate_control === "ICQ" && encoder.icq_quality === 22) ||
+    (encoder.rate_control === "CRF" && encoder.crf === 22);
+
+  if (scripts(read(collectionFile)).some(isFolderScript) &&
+      fs.existsSync(scriptPath) && fs.readFileSync(scriptPath, "utf8") === script &&
+      !needsQualityUpdate(read(encoderFile))) return;
+
+  const obs = path.join(stage, "bin", "64bit", "obs64.exe");
+  const running = powershell(
+    "$p = Get-Process obs64 -ErrorAction SilentlyContinue | Where-Object Path -eq $env:DEMO_RECORD_OBS; " +
+    "Write-Output $p.Id",
+    { DEMO_RECORD_OBS: obs },
+  );
+  if (running) {
+    const socket = await connectObs(settings);
+    try {
+      await waitForObs(socket);
+      const { outputs } = await request(socket, "GetOutputList");
+      const statuses = await Promise.all(outputs.map(({ outputName }) =>
+        request(socket, "GetOutputStatus", { outputName })));
+      if (statuses.some(({ outputActive }) => outputActive)) {
+        throw new Error("Stop the active OBS output before updating the Demo Recording setup.");
+      }
+    } finally {
+      if (socket.readyState !== WebSocket.CLOSED) {
+        const disconnected = new Promise((resolve) => socket.addEventListener("close", resolve, { once: true }));
+        socket.close();
+        await Promise.race([disconnected, delay(2500, undefined, { ref: false })]);
+      }
+    }
+    powershell(
+      "$p = Get-Process -Id ([int]$env:DEMO_RECORD_PID) -ErrorAction SilentlyContinue; " +
+      "if ($p) { $null = $p.CloseMainWindow(); " +
+      "if (!$p.WaitForExit(45000)) { " +
+      "throw 'Close the idle Demo Recording OBS window and run the command again.' } }",
+      { DEMO_RECORD_PID: running },
+    );
+  }
+
+  // OBS saves these files on exit, so read its latest settings before applying the update.
+  const collection = read(collectionFile);
+  if (!scripts(collection).some(isFolderScript)) {
+    collection.modules ??= {};
+    collection.modules["scripts-tool"] = [...scripts(collection), { path: scriptPath, settings: {} }];
+    writeJson(collectionFile, collection);
+  }
+  fs.writeFileSync(scriptPath, script);
+  const encoder = read(encoderFile);
+  if (needsQualityUpdate(encoder)) {
+    encoder[encoder.rate_control === "ICQ" ? "icq_quality" : "crf"] = recordingQuality;
+    writeJson(encoderFile, encoder);
+  }
+}
+
 async function run({ args = process.argv.slice(2), resolveLocalUrl, usage = help } = {}) {
   const { values, positionals } = parseArgs({
     args,
     allowPositionals: true,
-    options: { help: { type: "boolean" }, size: { type: "string", default: "1920x1080" } },
+    options: { help: { type: "boolean" }, size: { type: "string", default: "1920x1080" }, obs: { type: "boolean" } },
   });
   if (values.help) return console.log(usage);
   if (positionals.length !== 1) throw new Error(usage);
   if (process.platform !== "win32" || !globalThis.WebSocket) throw new Error("Requires Windows and Node.js 22+.");
   const size = recordingSize(values.size);
-  const stage = path.join(process.env.LOCALAPPDATA, "DemoRecording", "portable");
-  const videos = powershell("[Environment]::GetFolderPath('MyVideos')");
-  const recordings = path.join(videos || path.join(process.env.USERPROFILE, "Videos"), "Demo Recordings");
   const target = await recordingTarget(positionals[0], resolveLocalUrl);
+  const storage = path.join(process.env.LOCALAPPDATA, "DemoRecording");
+  const videos = powershell("[Environment]::GetFolderPath('MyVideos')") || path.join(process.env.USERPROFILE, "Videos");
+  if (!values.obs) {
+    const recordings = path.join(videos, "Screen Recordings");
+    await prepareScreen(target, size, path.join(storage, "chrome"), recordings, () => {
+      powershell(
+        "if (!(Get-AppxPackage -Name Microsoft.ScreenSketch)) { throw 'Install Windows Snipping Tool before preparing a screen recording.' }",
+      );
+      fs.mkdirSync(recordings, { recursive: true });
+      powershell(
+        "$shell = New-Object -ComObject Shell.Application; $shell.Explore($env:DEMO_RECORD_FOLDER)",
+        { DEMO_RECORD_FOLDER: recordings },
+      );
+    });
+    return;
+  }
+  const stage = path.join(storage, "portable");
+  const recordings = path.join(videos, "Demo Recordings");
   fs.mkdirSync(stage, { recursive: true });
   fs.mkdirSync(recordings, { recursive: true });
   const settings = prepareObs(stage, recordings, size);
+  await updateObsSetup(stage, settings);
   const socket = await openObs(stage, settings);
   try {
     await waitForObs(socket);
