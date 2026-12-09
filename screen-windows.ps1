@@ -1,6 +1,8 @@
+param([switch]$Batch)
+
 $ErrorActionPreference = 'Stop'
+[Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-$request = ConvertFrom-Json $env:DEMO_SCREEN_REQUEST
 Add-Type -AssemblyName System.Drawing,System.Windows.Forms,UIAutomationClient,UIAutomationTypes,WindowsBase
 $source = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'ScreenCapture.cs')
 Add-Type -TypeDefinition $source -ReferencedAssemblies @(
@@ -11,6 +13,37 @@ Add-Type -TypeDefinition $source -ReferencedAssemblies @(
     [Windows.Rect].Assembly.Location
 )
 [DemoRecording.ScreenCapture]::UsePhysicalPixels()
+
+function Invoke-ScreenOperation($request) {
+    switch ($request.action) {
+        'maximize' { [DemoRecording.ScreenCapture]::Maximize($request.marker) }
+        'measure' { [DemoRecording.ScreenCapture]::Measure($request.marker) }
+        'prepared-viewport' { [DemoRecording.ScreenCapture]::PreparedViewport($request.title, $request.width, $request.height) }
+        'viewport' {
+            [DemoRecording.ScreenCapture]::Viewport($request.handle, $request.width, $request.height, [bool]$request.settle)
+        }
+        'select' {
+            [DemoRecording.ScreenCapture]::Select(
+                $request.handle, $request.x, $request.y, $request.width, $request.height, [bool]$request.live, $request.title)
+        }
+        default { throw 'Unknown screen recording operation.' }
+    }
+}
+
+if ($Batch) {
+    while ($null -ne ($line = [Console]::ReadLine())) {
+        try {
+            $request = ConvertFrom-Json -InputObject $line
+            $response = @{ result = [string](Invoke-ScreenOperation $request) }
+        } catch {
+            $response = @{ error = $_.Exception.Message }
+        }
+        [Console]::WriteLine((ConvertTo-Json -InputObject $response -Compress))
+    }
+    return
+}
+
+$request = ConvertFrom-Json $env:DEMO_SCREEN_REQUEST
 if ($request.action -eq 'open-after-save') {
     $since = [DateTimeOffset]::FromUnixTimeMilliseconds($request.since).UtcDateTime
     $recentSnippingTool = [DateTime]::UtcNow
@@ -50,16 +83,4 @@ if ($request.action -eq 'open-after-save') {
     return
 }
 
-switch ($request.action) {
-    'maximize' { [DemoRecording.ScreenCapture]::Maximize($request.marker) }
-    'measure' { [DemoRecording.ScreenCapture]::Measure($request.marker) }
-    'prepared-viewport' { [DemoRecording.ScreenCapture]::PreparedViewport($request.title, $request.width, $request.height) }
-    'viewport' {
-        [DemoRecording.ScreenCapture]::Viewport($request.handle, $request.width, $request.height, [bool]$request.settle)
-    }
-    'select' {
-        [DemoRecording.ScreenCapture]::Select(
-            $request.handle, $request.x, $request.y, $request.width, $request.height, [bool]$request.live, $request.title)
-    }
-    default { throw 'Unknown screen recording operation.' }
-}
+Invoke-ScreenOperation $request

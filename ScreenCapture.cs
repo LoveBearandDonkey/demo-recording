@@ -44,6 +44,8 @@ namespace DemoRecording
         [DllImport("user32.dll")]
         private static extern bool ShowWindow(IntPtr window, int command);
         [DllImport("user32.dll")]
+        private static extern bool IsZoomed(IntPtr window);
+        [DllImport("user32.dll")]
         private static extern bool SetPhysicalCursorPos(int x, int y);
         [DllImport("user32.dll")]
         private static extern bool GetPhysicalCursorPos(out Point point);
@@ -108,6 +110,7 @@ namespace DemoRecording
         private static void ActivateChrome(IntPtr chrome)
         {
             if (chrome == IntPtr.Zero) throw new InvalidOperationException("The recording Chrome window was not found.");
+            if (GetForegroundWindow() == chrome && IsZoomed(chrome)) return;
             ShowWindow(chrome, 3);
             SetForegroundWindow(chrome);
             Thread.Sleep(150);
@@ -144,9 +147,18 @@ namespace DemoRecording
 
         public static long Maximize(string marker)
         {
-            var chrome = ChromeWindow(marker);
-            ActivateChrome(chrome);
-            return chrome.ToInt64();
+            for (int attempt = 0; attempt < 20; attempt++)
+            {
+                var chrome = ChromeWindow(marker);
+                if (chrome != IntPtr.Zero)
+                {
+                    ActivateChrome(chrome);
+                    return chrome.ToInt64();
+                }
+                // Chrome publishes tab title changes to the native window asynchronously.
+                Thread.Sleep(50);
+            }
+            throw new InvalidOperationException("The recording Chrome window was not found.");
         }
 
         private static Rectangle FindViewport(IntPtr chrome, int width, int height, bool matchAspectRatio = false)

@@ -372,10 +372,8 @@ async function run({ args = process.argv.slice(2), resolveLocalUrl, usage = help
     const since = Date.now();
     await prepareScreen(target, size, values.new ? path.join(storage, "chrome") : undefined, recordings, () => {
       powershell(
-        "if (!(Get-AppxPackage -Name Microsoft.ScreenSketch)) { throw 'Install Windows Snipping Tool before preparing a screen recording.' }",
-      );
-      fs.mkdirSync(recordings, { recursive: true });
-      powershell(
+        "if (!(Get-AppxPackage -Name Microsoft.ScreenSketch)) { throw 'Install Windows Snipping Tool before preparing a screen recording.' }; " +
+        "$null = [IO.Directory]::CreateDirectory($env:DEMO_RECORD_FOLDER); " +
         "$shell = New-Object -ComObject Shell.Application; $shell.Explore($env:DEMO_RECORD_FOLDER)",
         { DEMO_RECORD_FOLDER: recordings },
       );

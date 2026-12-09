@@ -1,7 +1,8 @@
-const { execFileSync, spawn } = require("node:child_process");
+const { spawn } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
 const { randomUUID } = require("node:crypto");
+const { createInterface } = require("node:readline");
 const { setTimeout: delay } = require("node:timers/promises");
 const { pathToFileURL } = require("node:url");
 
@@ -16,26 +17,59 @@ function chromeExecutable() {
   return executable;
 }
 
-function windows(action, data) {
-  try {
-    const output = execFileSync("powershell.exe", [
-      "-NoProfile", "-NonInteractive", "-File", path.join(__dirname, "screen-windows.ps1"),
-    ], {
-      env: { ...process.env, DEMO_SCREEN_REQUEST: JSON.stringify({ action, ...data }) },
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true,
-      timeout: 30_000,
+function startWindows() {
+  const child = spawn("powershell.exe", [
+    "-NoProfile", "-NonInteractive", "-File", path.join(__dirname, "screen-windows.ps1"), "-Batch",
+  ], { windowsHide: true });
+  let pending;
+  let failure;
+  let stderr = "";
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", (data) => { stderr = (stderr + data).slice(0, 2048); });
+
+  function finish(error, line) {
+    if (!pending) return;
+    const { timer, reject, resolve } = pending;
+    pending = undefined;
+    clearTimeout(timer);
+    if (error) reject(error);
+    else resolve(line);
+  }
+
+  child.on("error", (error) => { failure = error; finish(error); });
+  child.stdin.on("error", (error) => {
+    if (error.code !== "EPIPE" && error.code !== "ERR_STREAM_DESTROYED") finish(error);
+  });
+  child.on("close", (code) => {
+    failure ??= new Error(stderr.trim().split(/\r?\n/).slice(0, 2).join(" ") ||
+      `Windows screen helper stopped (exit code ${code}).`);
+    finish(failure);
+  });
+  const output = createInterface({ input: child.stdout });
+  output.on("line", (line) => finish(null, line));
+
+  async function run(action, data) {
+    if (failure) throw failure;
+    const request = JSON.stringify({ action, ...data });
+    const line = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        failure = new Error(`Windows did not finish ${action} within 30 seconds.`);
+        finish(failure);
+        child.kill();
+      }, 30_000);
+      pending = { timer, reject, resolve };
+      child.stdin.write(request + "\n", "utf8");
     });
-    const numbers = output.trim().split(",").map(Number);
+    const { result, error } = JSON.parse(line);
+    if (error) throw new Error(error);
     const counts = { maximize: 1, measure: 5, viewport: 5, "prepared-viewport": 5, select: 4 };
-    if (numbers.length !== counts[action] || !numbers.every(Number.isSafeInteger)) {
+    const numbers = result?.trim().split(",").map(Number);
+    if (!result?.trim() || numbers.length !== counts[action] || !numbers.every(Number.isSafeInteger)) {
       throw new Error("Windows did not report physical screen coordinates.");
     }
     return numbers;
-  } catch (error) {
-    throw new Error(error.stderr?.trim().split(/\r?\n/).slice(0, 2).join(" ") || error.message);
   }
+  return { run, close: () => child.stdin.end() };
 }
 
 function devToolsPort(profile) {
@@ -246,7 +280,7 @@ async function fittedViewport(frontend, [width, height], measure) {
     await delay(250);
     const expectedWidth = multiple * (width / divisor);
     const expectedHeight = multiple * (height / divisor);
-    const [handle, x, y, measuredWidth, measuredHeight] = measure(expectedWidth, expectedHeight);
+    const [handle, x, y, measuredWidth, measuredHeight] = await measure(expectedWidth, expectedHeight);
     if (measuredWidth === expectedWidth && measuredHeight === expectedHeight) {
       const layout = await frontend.evaluate(viewportLayout);
       return { handle, x, y, width: measuredWidth, height: measuredHeight, layout, zoom };
@@ -266,7 +300,7 @@ async function verifyViewport(page, frontend, size, frame) {
   }
 }
 
-async function prepareNewChrome(url, size, profile, openFolder) {
+async function prepareNewChrome(url, size, profile, openFolder, windows) {
   const session = await openChrome(profile, openFolder);
   const page = await connect(session.page);
   let frontend;
@@ -279,7 +313,7 @@ async function prepareNewChrome(url, size, profile, openFolder) {
       document.documentElement.style.background = '#15dbb9';
     })()`);
     await page.call("Page.bringToFront");
-    windows("maximize", { marker });
+    await windows("maximize", { marker });
     let frame = await fittedViewport(frontend, size, () => windows("measure", { marker }));
     const navigation = await page.call("Page.navigate", { url });
     if (navigation.errorText) throw new Error(`Chrome could not open the page: ${navigation.errorText}`);
@@ -291,7 +325,7 @@ async function prepareNewChrome(url, size, profile, openFolder) {
     }
     const handle = frame.handle;
     const measure = (width, height) => windows("viewport", { handle, width, height, settle: false });
-    const [, x, y, actualWidth, actualHeight] = measure(frame.width, frame.height);
+    const [, x, y, actualWidth, actualHeight] = await measure(frame.width, frame.height);
     const [scale, dpi] = await frontend.evaluate("[demoRecordingView.model.fitScale(), demoRecordingView.app.toolboxWindow.devicePixelRatio]");
     const divisor = gcd(...size);
     const fitsCurrentWindow = x === frame.x && y === frame.y &&
@@ -315,7 +349,7 @@ async function prepareNewChrome(url, size, profile, openFolder) {
   }
 }
 
-async function prepareExistingChrome(url, size, openFolder) {
+async function prepareExistingChrome(url, size, openFolder, windows) {
   const browser = await connectExistingChrome();
   let frame;
   try {
@@ -339,7 +373,7 @@ async function prepareExistingChrome(url, size, openFolder) {
     await enableDeviceToolbar(frontend, ...size);
     await page.call("Page.bringToFront");
     const { targetInfo: { title } } = await browser.call("Target.getTargetInfo", { targetId });
-    const [handle] = windows("maximize", { marker: title || url });
+    const [handle] = await windows("maximize", { marker: title || url });
     frame = await fittedViewport(frontend, size, (width, height) => windows("viewport", { handle, width, height }));
     await verifyViewport(page, frontend, size, frame);
     const isOriginalDocument = await page.evaluate(`(() => {
@@ -358,7 +392,7 @@ async function prepareExistingChrome(url, size, openFolder) {
   }
   // Chrome removes the debugging banner when the connection closes, which can move the viewport.
   const { handle, width, height } = frame;
-  const [, x, y, actualWidth, actualHeight] = windows("viewport", { handle, width, height, settle: true });
+  const [, x, y, actualWidth, actualHeight] = await windows("viewport", { handle, width, height, settle: true });
   if (actualWidth !== width || actualHeight !== height) {
     throw new Error("Could not verify the existing Chrome viewport after disconnecting DevTools.");
   }
@@ -367,21 +401,22 @@ async function prepareExistingChrome(url, size, openFolder) {
 
 async function prepareScreen(target, size, profile, folder, openFolder, preparedTab) {
   const url = target.is_local_file ? pathToFileURL(target.local_file).href : target.url;
+  const { run: windows, close } = startWindows();
   let session;
-  if (preparedTab) {
-    const [width, height] = size;
-    const [handle, x, y, actualWidth, actualHeight] = windows("prepared-viewport", { title: preparedTab, width, height });
-    console.log(`Measured Chrome area: ${actualWidth}×${actualHeight} physical pixels at (${x}, ${y}).`);
-    await openFolder();
-    session = { frame: { handle, x, y, width: actualWidth, height: actualHeight } };
-  } else {
-    session = profile
-      ? await prepareNewChrome(url, size, profile, openFolder)
-      : await prepareExistingChrome(url, size, openFolder);
-  }
   try {
+    if (preparedTab) {
+      const [width, height] = size;
+      const [handle, x, y, actualWidth, actualHeight] = await windows("prepared-viewport", { title: preparedTab, width, height });
+      console.log(`Measured Chrome area: ${actualWidth}×${actualHeight} physical pixels at (${x}, ${y}).`);
+      await openFolder();
+      session = { frame: { handle, x, y, width: actualWidth, height: actualHeight } };
+    } else {
+      session = profile
+        ? await prepareNewChrome(url, size, profile, openFolder, windows)
+        : await prepareExistingChrome(url, size, openFolder, windows);
+    }
     const { layout: _, zoom, ...selection } = session.frame;
-    const [x, y, width, height] = windows("select", { ...selection, live: true, title: preparedTab });
+    const [x, y, width, height] = await windows("select", { ...selection, live: true, title: preparedTab });
     if (x !== selection.x || y !== selection.y || width !== selection.width || height !== selection.height ||
         width * size[1] !== height * size[0]) {
       throw new Error("The recording selection does not match Chrome's physical viewport and aspect ratio.");
@@ -393,10 +428,11 @@ async function prepareScreen(target, size, profile, folder, openFolder, prepared
     console.log(`Verified Snipping Tool selection: ${width}×${height} physical pixels at (${x}, ${y}). Click Start to record.`);
     console.log(`Recording folder: ${folder}`);
   } catch (error) {
-    if (session.cancel) await session.cancel().catch(() => {});
+    if (session?.cancel) await session.cancel().catch(() => {});
     throw error;
   } finally {
-    await session.close?.();
+    close();
+    await session?.close?.();
   }
 }
 
